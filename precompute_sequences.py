@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""
+Precompute OBJ sequences for the Gauss-Bonnet theorem animation.
+
+1. Load bunny mesh and starting vertex
+2. Sort triangles by geodesic distance from start (using Geodesics In Heat)
+3. Output frame sequences:
+   - bunny_XXXX.obj: Full bunny with red region (growing flood-fill)
+   - sphere_XXXX.obj: Unit sphere with Gauss map of the red region
+     (with normal displacement for multiply-covered regions)
+"""
+
+import argparse
+import os
+from pathlib import Path
+
+import numpy as np
+import potpourri3d as pp3d
+
+
+def load_obj(path: str) -> tuple[np.ndarray, np.ndarray]:
+    """Load OBJ mesh; returns V (Nx3), F (Mx3) with 0-based indices."""
+    V, F = pp3d.read_mesh(path)
+    return V, F
+
+
+def compute_face_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """Compute unit face normals for each triangle."""
+    e1 = V[F[:, 1]] - V[F[:, 0]]
+    e2 = V[F[:, 2]] - V[F[:, 0]]
+    n = np.cross(e1, e2)
+    lens = np.linalg.norm(n, axis=1, keepdims=True)
+    lens = np.where(lens > 1e-12, lens, 1.0)
+    return n / lens
+
+
+def compute_face_centroids(V: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """Compute centroid of each triangle."""
+    return np.mean(V[F], axis=1)
+
+
+def compute_triangle_geodesic_distances(
+    V: np.ndarray, F: np.ndarray, start_vert: int
+) -> np.ndarray:
+    """Compute geodesic distance from start vertex to each vertex."""
+    solver = pp3d.MeshHeatMethodDistanceSolver(V, F)
+    return solver.compute_distance(start_vert)
+
+
+def triangle_distance_from_vertices(
+    dist: np.ndarray, F: np.ndarray
+) -> np.ndarray:
+    """Per-triangle distance: take min of vertex distances (for flood-fill order)."""
+    return np.min(dist[F], axis=1)
+
+
+def write_obj(
+    path: str,
+    V: np.ndarray,
+    F: np.ndarray,
+    groups: list[tuple[str, np.ndarray]] | None = None,
+    mtllib: str | None = None,
+) -> None:
+    """
+    Write OBJ with optional mesh groups.
+
+    groups: list of (name, face_indices) for g/usemtl blocks.
+    mtllib: if set, write mtllib directive (for bunny materials).
+    """
+    with open(path, "w") as f:
+        if mtllib:
+            f.write(f"mtllib {mtllib}\n")
+        f.write("# Generated for Gauss-Bonnet animation\n")
+        for v in V:
+            f.write(f"v {v[0]:.6f} {v[1]:.6f} {v[2]:.6f}\n")
+
+        if groups:
+            for name, face_indices in groups:
+                f.write(f"g {name}\n")
+                f.write(f"usemtl {name}\n")
+                for i in face_indices:
+                    # OBJ uses 1-based indices
+                    a, b, c = F[i][0] + 1, F[i][1] + 1, F[i][2] + 1
+                    f.write(f"f {a} {b} {c}\n")
+        else:
+            for row in F:
+                a, b, c = row[0] + 1, row[1] + 1, row[2] + 1
+                f.write(f"f {a} {b} {c}\n")
+
+
+def create_sphere_mesh( subdivisions: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    """Create a unit sphere mesh via subdivision of icosahedron."""
+    t = (1 + np.sqrt(5)) / 2
+    V = np.array(
+        [
+            [-1, t, 0],
+            [1, t, 0],
+            [-1, -t, 0],
+            [1, -t, 0],
+            [0, -1, t],
+            [0, 1, t],
+            [0, -1, -t],
+            [0, 1, -t],
+            [t, 0, -1],
+            [t, 0, 1],
+            [-t, 0, -1],
+            [-t, 0, 1],
+        ],
+        dtype=float,
+    )
+    F = np.array(
+        [
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ],
+        dtype=int,
+    )
+
+    def subdivide(V, F):
+        nv = len(V)
+        edge_mid = {}
+        newV = list(V)
+        newF = []
+
+        def mid(a, b):
+            key = (min(a, b), max(a, b))
+            if key not in edge_mid:
+                m = len(newV)
+                newV.append((V[a] + V[b]) / 2)
+                edge_mid[key] = m
+            return edge_mid[key]
+
+        for a, b, c in F:
+            ab = mid(a, b)
+            bc = mid(b, c)
+            ca = mid(c, a)
+            newF.extend(
+                [
+                    [a, ab, ca],
+                    [b, bc, ab],
+                    [c, ca, bc],
+                    [ab, bc, ca],
+                ]
+            )
+
+        return np.array(newV), np.array(newF)
+
+    for _ in range(subdivisions):
+        V, F = subdivide(V, F)
+
+    # Project to unit sphere
+    norms = np.linalg.norm(V, axis=1, keepdims=True)
+    V = V / np.where(norms > 1e-10, norms, 1.0)
+
+    return V, F
+
+
+def build_gauss_sphere_frame(
+    V_bunny: np.ndarray,
+    F_bunny: np.ndarray,
+    face_normals: np.ndarray,
+    tri_dist: np.ndarray,
+    tri_order: np.ndarray,
+    n_triangles: int,
+    displacement_scale: float = 0.15,
+    base_radius: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Build a mesh for the Gauss map on the sphere.
+
+    For each of the first n_triangles (in geodesic order), we place a small
+    triangle on the sphere at the face normal. Displacement along normal
+    is proportional to geodesic distance to show multiply-covered regions.
+    """
+    # Small triangle in tangent plane (before projecting to sphere)
+    r = 0.03  # radius of small patch
+    angles = np.array([0, 2 * np.pi / 3, 4 * np.pi / 3])
+    dx = r * np.cos(angles)
+    dy = r * np.sin(angles)
+
+    all_V = []
+    all_F = []
+    offset = 0
+
+    for idx in range(n_triangles):
+        fi = tri_order[idx]
+        n = face_normals[fi]
+        d = tri_dist[fi]
+
+        # Displacement: push outward for higher geodesic distance
+        disp = base_radius + displacement_scale * d
+        center = n * disp
+
+        # Build tangent frame at n
+        if abs(n[2]) < 0.99:
+            t1 = np.cross(n, np.array([0, 0, 1]))
+        else:
+            t1 = np.cross(n, np.array([1, 0, 0]))
+        t1 = t1 / np.linalg.norm(t1)
+        t2 = np.cross(n, t1)
+        t2 = t2 / np.linalg.norm(t2)
+
+        # Three vertices of small triangle
+        verts = np.array(
+            [
+                center + dx[i] * t1 + dy[i] * t2
+                for i in range(3)
+            ]
+        )
+        # Project to sphere of radius disp (keep radial distance)
+        norms = np.linalg.norm(verts, axis=1, keepdims=True)
+        verts = verts / np.where(norms > 1e-10, norms, 1.0) * disp
+
+        base = offset
+        all_V.append(verts)
+        all_F.append([base, base + 1, base + 2])
+        offset += 3
+
+    if not all_V:
+        # Empty frame: return minimal sphere
+        V_s, F_s = create_sphere_mesh(1)
+        return V_s * base_radius, F_s
+
+    V_out = np.vstack(all_V)
+    F_out = np.vstack(all_F)
+    return V_out, F_out
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Precompute OBJ sequences for Gauss-Bonnet animation"
+    )
+    parser.add_argument(
+        "--bunny",
+        default="bunny.obj",
+        help="Path to bunny OBJ",
+    )
+    parser.add_argument(
+        "--startvert",
+        default="startvert.txt",
+        help="Path to file with starting vertex index (1-based)",
+    )
+    parser.add_argument(
+        "--outdir",
+        default="frames",
+        help="Output directory for frame sequences",
+    )
+    parser.add_argument(
+        "--frames",
+        type=int,
+        default=120,
+        help="Number of frames (default 120 for 10s at 12fps)",
+    )
+    parser.add_argument(
+        "--displacement",
+        type=float,
+        default=0.12,
+        help="Normal displacement scale for Gauss sphere multiply-cover",
+    )
+    args = parser.parse_args()
+
+    base = Path(args.outdir)
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "bunny").mkdir(exist_ok=True)
+    (base / "sphere").mkdir(exist_ok=True)
+
+    # Load mesh and start vertex
+    V, F = load_obj(args.bunny)
+    with open(args.startvert) as f:
+        start_vert_1based = int(f.read().strip())
+    start_vert = start_vert_1based - 1  # convert to 0-based
+
+    n_faces = len(F)
+    print(f"Loaded {len(V)} vertices, {n_faces} faces")
+    print(f"Start vertex: {start_vert_1based} (0-based: {start_vert})")
+
+    # Geodesic distances
+    print("Computing geodesic distances (heat method)...")
+    vert_dist = compute_triangle_geodesic_distances(V, F, start_vert)
+    tri_dist = triangle_distance_from_vertices(vert_dist, F)
+    tri_order = np.argsort(tri_dist)
+    print("Done.")
+
+    face_normals = compute_face_normals(V, F)
+
+    # Frame indices: logarithmic spacing so we see more action early
+    frame_indices = np.linspace(0, 1, args.frames) ** 0.7
+    frame_indices = (frame_indices * (n_faces - 1)).astype(int)
+    frame_indices = np.unique(np.clip(frame_indices, 0, n_faces - 1))
+
+    print(f"Writing {len(frame_indices)} frames...")
+
+    for fi, last_idx in enumerate(frame_indices):
+        n_tri = int(last_idx) + 1  # number of triangles to include
+        n_tri = min(n_tri, n_faces)
+
+        # Bunny frame: full mesh with gray/red groups
+        red_faces = set(tri_order[:n_tri])
+        gray_faces = [i for i in range(n_faces) if i not in red_faces]
+        red_face_arr = np.array(sorted(red_faces))
+        gray_face_arr = np.array(gray_faces)
+
+        bunny_path = base / "bunny" / f"bunny_{fi:04d}.obj"
+        write_obj(
+            str(bunny_path),
+            V,
+            F,
+            groups=[
+                ("gray", gray_face_arr),
+                ("red", red_face_arr),
+            ],
+            mtllib="materials.mtl",
+        )
+
+        # Sphere frame: Gauss map with displacement
+        V_s, F_s = build_gauss_sphere_frame(
+            V,
+            F,
+            face_normals,
+            tri_dist,
+            tri_order,
+            n_tri,
+            displacement_scale=args.displacement,
+        )
+        sphere_path = base / "sphere" / f"sphere_{fi:04d}.obj"
+        write_obj(str(sphere_path), V_s, F_s)
+
+        if (fi + 1) % 20 == 0 or fi == 0:
+            print(f"  Frame {fi + 1}/{len(frame_indices)}: {n_tri} triangles")
+
+    # Write MTL for bunny (gray and red materials)
+    mtl_path = base / "bunny" / "materials.mtl"
+    with open(mtl_path, "w") as f:
+        f.write("newmtl gray\n")
+        f.write("Kd 0.7 0.7 0.7\n")
+        f.write("Ka 0.2 0.2 0.2\n\n")
+        f.write("newmtl red\n")
+        f.write("Kd 0.9 0.2 0.2\n")
+        f.write("Ka 0.3 0.1 0.1\n")
+
+    print(f"\nDone. Frames in {base}")
+    print(f"  Bunny: {base / 'bunny'}")
+    print(f"  Sphere: {base / 'sphere'}")
+
+
+if __name__ == "__main__":
+    main()

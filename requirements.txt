@@ -1,0 +1,2 @@
+numpy>=1.20
+potpourri3d>=1.2.0

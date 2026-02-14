@@ -1,0 +1,200 @@
+"""
+Blender script to render the Gauss-Bonnet animation.
+
+Run from Blender's Scripting workspace or:
+  blender --background --python blender_render_animation.py
+
+Or run interactively: open Blender, go to Scripting, open this file, run it.
+
+This script:
+1. Clears the default scene
+2. Preloads bunny and sphere OBJ sequences into memory
+3. Creates objects and registers frame-change handler to swap meshes
+4. Sets up materials, camera, lights
+5. Renders the animation (or scrub timeline to preview)
+"""
+
+import bpy
+import os
+from pathlib import Path
+
+# === CONFIGURATION ===
+FRAMES_DIR = Path(__file__).parent / "frames"
+BUNNY_SEQ = FRAMES_DIR / "bunny"
+SPHERE_SEQ = FRAMES_DIR / "sphere"
+NUM_FRAMES = None  # Auto-detect from frames/bunny/*.obj count
+FPS = 12
+BUNNY_OFFSET = (-2.5, 0, 0)
+SPHERE_OFFSET = (2.5, 0, 0)
+SPHERE_SCALE = 1.2
+
+# Preloaded mesh cache: mesh_cache_bunny[i], mesh_cache_sphere[i]
+mesh_cache_bunny = []
+mesh_cache_sphere = []
+
+
+def obj_import(filepath: str):
+    """Import OBJ, compatible with Blender 3.x and 4.x."""
+    try:
+        bpy.ops.wm.obj_import(filepath=str(filepath))
+    except AttributeError:
+        bpy.ops.import_scene.obj(filepath=str(filepath), use_split_objects=False)
+
+
+def preload_meshes():
+    """Load all frame meshes into cache. Returns (bunny_meshes, sphere_meshes)."""
+    global mesh_cache_bunny, mesh_cache_sphere
+    mesh_cache_bunny = []
+    mesh_cache_sphere = []
+    n = get_num_frames()
+
+    for i in range(n):
+        bp = BUNNY_SEQ / f"bunny_{i:04d}.obj"
+        sp = SPHERE_SEQ / f"sphere_{i:04d}.obj"
+        if bp.exists():
+            obj_import(str(bp))
+            obj = bpy.context.active_object
+            mesh = obj.data
+            mesh.use_fake_user = True  # Keep mesh alive after object removal
+            mesh_cache_bunny.append(mesh)
+            bpy.data.objects.remove(obj)
+        else:
+            mesh_cache_bunny.append(None)
+        if sp.exists():
+            obj_import(str(sp))
+            obj = bpy.context.active_object
+            mesh = obj.data
+            mesh.use_fake_user = True
+            mesh_cache_sphere.append(mesh)
+            bpy.data.objects.remove(obj)
+        else:
+            mesh_cache_sphere.append(None)
+
+    return mesh_cache_bunny, mesh_cache_sphere
+
+
+def frame_change_handler(scene, depsgraph):
+    """On frame change, swap bunny and sphere mesh data."""
+    frame = scene.frame_current
+    if frame < 0 or frame >= len(mesh_cache_bunny) or not mesh_cache_bunny:
+        return
+    bunny_obj = bpy.data.objects.get("Bunny")
+    sphere_obj = bpy.data.objects.get("GaussSphere")
+    if bunny_obj and mesh_cache_bunny[frame]:
+        bunny_obj.data = mesh_cache_bunny[frame]
+    if sphere_obj and mesh_cache_sphere[frame]:
+        sphere_obj.data = mesh_cache_sphere[frame]
+
+
+def clear_scene():
+    bpy.ops.object.select_all(action="SELECT")
+    bpy.ops.object.delete(use_global=False)
+
+
+def create_materials():
+    gray = bpy.data.materials.new(name="gray")
+    gray.use_nodes = True
+    gray.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.65, 0.65, 0.65, 1.0)
+    gray.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.4
+
+    red = bpy.data.materials.new(name="red")
+    red.use_nodes = True
+    red.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.9, 0.2, 0.2, 1.0)
+    red.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.3
+
+    return gray, red
+
+
+def get_num_frames():
+    global NUM_FRAMES
+    if NUM_FRAMES is not None:
+        return NUM_FRAMES
+    if not BUNNY_SEQ.exists():
+        return 120
+    count = len(list(BUNNY_SEQ.glob("bunny_*.obj")))
+    NUM_FRAMES = count if count > 0 else 120
+    return NUM_FRAMES
+
+
+def main():
+    n_frames = get_num_frames()
+    if not BUNNY_SEQ.exists() or not (BUNNY_SEQ / "bunny_0000.obj").exists():
+        print("ERROR: Run precompute_sequences.py first to generate frames!")
+        return
+
+    clear_scene()
+    gray_mat, red_mat = create_materials()
+
+    print("Preloading meshes...")
+    preload_meshes()
+    print(f"Loaded {len(mesh_cache_bunny)} bunny frames, {len(mesh_cache_sphere)} sphere frames")
+
+    # Create bunny object with first frame mesh
+    bunny_obj = bpy.data.objects.new("Bunny", mesh_cache_bunny[0])
+    bpy.context.collection.objects.link(bunny_obj)
+    bunny_obj.location = BUNNY_OFFSET
+    # Materials from OBJ mtl are usually auto-assigned; add fallbacks if needed
+    if not bunny_obj.data.materials:
+        bunny_obj.data.materials.append(gray_mat)
+        bunny_obj.data.materials.append(red_mat)
+
+    # Create sphere object
+    sphere_obj = bpy.data.objects.new("GaussSphere", mesh_cache_sphere[0])
+    bpy.context.collection.objects.link(sphere_obj)
+    sphere_obj.location = SPHERE_OFFSET
+    sphere_obj.scale = (SPHERE_SCALE,) * 3
+    if not sphere_obj.data.materials:
+        sphere_obj.data.materials.append(red_mat)
+
+    # Wireframe sphere backdrop for Gauss map
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=1.0)
+    wire_sphere = bpy.context.active_object
+    wire_sphere.name = "SphereBackdrop"
+    wire_sphere.location = SPHERE_OFFSET
+    wire_sphere.scale = (SPHERE_SCALE,) * 3
+    wire_mat = bpy.data.materials.new(name="wire")
+    wire_mat.use_nodes = True
+    wire_mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.12, 0.12, 0.18, 1.0)
+    wire_mat.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 1.0
+    wire_sphere.data.materials.append(wire_mat)
+    wire_sphere.display_type = "WIRE"
+
+    # Camera
+    bpy.ops.object.camera_add(location=(0, -6, 2.5))
+    cam = bpy.context.active_object
+    cam.rotation_euler = (1.1, 0, 0)
+
+    # Lights
+    bpy.ops.object.light_add(type="AREA", location=(5, -5, 8))
+    bpy.context.active_object.data.energy = 300
+    bpy.context.active_object.data.size = 4
+    bpy.ops.object.light_add(type="AREA", location=(-4, 4, 5))
+    bpy.context.active_object.data.energy = 100
+    bpy.context.active_object.data.size = 3
+    bpy.ops.object.light_add(type="AREA", location=(0, 6, 4))
+    bpy.context.active_object.data.energy = 80
+    bpy.context.active_object.data.size = 2
+
+    # Animation
+    n_frames = get_num_frames()
+    scene = bpy.context.scene
+    scene.frame_start = 0
+    scene.frame_end = n_frames - 1
+    scene.render.fps = FPS
+    scene.frame_current = 0
+    scene.camera = cam
+
+    # Frame handler
+    if frame_change_handler not in bpy.app.handlers.frame_change_pre:
+        bpy.app.handlers.frame_change_pre.append(frame_change_handler)
+
+    # Select camera for convenience
+    bpy.ops.object.select_all(action="DESELECT")
+    cam.select_set(True)
+    bpy.context.view_layer.objects.active = cam
+
+    print("Scene ready. Scrub timeline to preview; Render > Render Animation to render.")
+
+
+if __name__ == "__main__":
+    main()
