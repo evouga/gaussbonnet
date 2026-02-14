@@ -46,4 +46,4 @@ Scrub the timeline to preview; use **Render > Render Animation** (Ctrl+F12) to r
 
 - **Camera**: Adjust `cam.location` and `cam.rotation_euler` in `blender_render_animation.py`
 - **Positions**: `BUNNY_OFFSET`, `SPHERE_OFFSET`, `SPHERE_SCALE`
-- **Start vertex**: Edit `startvert.txt` (1-based vertex index)
+- **Start vertex**: Edit `startvert.txt` (0-based vertex index)

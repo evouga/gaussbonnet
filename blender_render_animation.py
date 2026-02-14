@@ -15,7 +15,7 @@ This script:
 """
 
 import bpy
-import os
+import math
 from pathlib import Path
 
 # === CONFIGURATION ===
@@ -24,9 +24,10 @@ BUNNY_SEQ = FRAMES_DIR / "bunny"
 SPHERE_SEQ = FRAMES_DIR / "sphere"
 NUM_FRAMES = None  # Auto-detect from frames/bunny/*.obj count
 FPS = 12
-BUNNY_OFFSET = (-2.5, 0, 0)
-SPHERE_OFFSET = (2.5, 0, 0)
-SPHERE_SCALE = 1.2
+# 50% closer than before (was 5 units apart, now 2.5)
+BUNNY_OFFSET = (-1.25, 0, 0)
+SPHERE_OFFSET = (1.25, 0, 0)
+SPHERE_SCALE = 1.0  # Sphere radius; bunny scaled so sphere is ~70% of bunny's bounding sphere
 
 # Preloaded mesh cache: mesh_cache_bunny[i], mesh_cache_sphere[i]
 mesh_cache_bunny = []
@@ -133,6 +134,24 @@ def main():
     bunny_obj = bpy.data.objects.new("Bunny", mesh_cache_bunny[0])
     bpy.context.collection.objects.link(bunny_obj)
     bunny_obj.location = BUNNY_OFFSET
+    # Rotate 90° about x-axis
+    bunny_obj.rotation_euler = (math.pi / 2, 0, 0)
+    # Scale so sphere is ~70% of bunny's bounding sphere
+    mesh = bunny_obj.data
+    verts = [mesh.vertices[i].co for i in range(len(mesh.vertices))]
+    nv = len(verts)
+    center = (
+        sum(v.x for v in verts) / nv,
+        sum(v.y for v in verts) / nv,
+        sum(v.z for v in verts) / nv,
+    )
+    r_bunny = max(
+        math.sqrt((v.x - center[0]) ** 2 + (v.y - center[1]) ** 2 + (v.z - center[2]) ** 2)
+        for v in verts
+    )
+    # Target: bunny bounding sphere = sphere_radius / 0.7
+    bunny_scale = (SPHERE_SCALE / 0.7) / r_bunny
+    bunny_obj.scale = (bunny_scale,) * 3
     # Materials from OBJ mtl are usually auto-assigned; add fallbacks if needed
     if not bunny_obj.data.materials:
         bunny_obj.data.materials.append(gray_mat)

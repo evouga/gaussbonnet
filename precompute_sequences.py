@@ -34,6 +34,30 @@ def compute_face_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
     return n / lens
 
 
+def compute_vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """Compute unit vertex normals as area-weighted average of incident face normals."""
+    face_normals = compute_face_normals(V, F)
+    face_areas = np.linalg.norm(
+        np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]), axis=1
+    ) / 2
+    nv = len(V)
+    vnorm = np.zeros((nv, 3))
+    vweight = np.zeros(nv)
+    for i, (a, b, c) in enumerate(F):
+        w = face_areas[i]
+        vnorm[a] += w * face_normals[i]
+        vnorm[b] += w * face_normals[i]
+        vnorm[c] += w * face_normals[i]
+        vweight[a] += w
+        vweight[b] += w
+        vweight[c] += w
+    vweight = np.where(vweight > 1e-12, vweight, 1.0)
+    vnorm = vnorm / vweight[:, np.newaxis]
+    lens = np.linalg.norm(vnorm, axis=1, keepdims=True)
+    lens = np.where(lens > 1e-12, lens, 1.0)
+    return vnorm / lens
+
+
 def compute_face_centroids(V: np.ndarray, F: np.ndarray) -> np.ndarray:
     """Compute centroid of each triangle."""
     return np.mean(V[F], axis=1)
@@ -176,72 +200,44 @@ def create_sphere_mesh( subdivisions: int = 3) -> tuple[np.ndarray, np.ndarray]:
 def build_gauss_sphere_frame(
     V_bunny: np.ndarray,
     F_bunny: np.ndarray,
-    face_normals: np.ndarray,
-    tri_dist: np.ndarray,
+    vertex_normals: np.ndarray,
+    vert_dist: np.ndarray,
     tri_order: np.ndarray,
     n_triangles: int,
     displacement_scale: float = 0.15,
     base_radius: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Build a mesh for the Gauss map on the sphere.
+    Build a continuous mesh for the Gauss map on the sphere.
 
-    For each of the first n_triangles (in geodesic order), we place a small
-    triangle on the sphere at the face normal. Displacement along normal
+    Uses vertex normals so triangles that share an edge on the bunny map to
+    spherical triangles that share an edge. Displacement along the normal
     is proportional to geodesic distance to show multiply-covered regions.
     """
-    # Small triangle in tangent plane (before projecting to sphere)
-    r = 0.03  # radius of small patch
-    angles = np.array([0, 2 * np.pi / 3, 4 * np.pi / 3])
-    dx = r * np.cos(angles)
-    dy = r * np.sin(angles)
-
-    all_V = []
-    all_F = []
-    offset = 0
-
-    for idx in range(n_triangles):
-        fi = tri_order[idx]
-        n = face_normals[fi]
-        d = tri_dist[fi]
-
-        # Displacement: push outward for higher geodesic distance
-        disp = base_radius + displacement_scale * d
-        center = n * disp
-
-        # Build tangent frame at n
-        if abs(n[2]) < 0.99:
-            t1 = np.cross(n, np.array([0, 0, 1]))
-        else:
-            t1 = np.cross(n, np.array([1, 0, 0]))
-        t1 = t1 / np.linalg.norm(t1)
-        t2 = np.cross(n, t1)
-        t2 = t2 / np.linalg.norm(t2)
-
-        # Three vertices of small triangle
-        verts = np.array(
-            [
-                center + dx[i] * t1 + dy[i] * t2
-                for i in range(3)
-            ]
-        )
-        # Project to sphere of radius disp (keep radial distance)
-        norms = np.linalg.norm(verts, axis=1, keepdims=True)
-        verts = verts / np.where(norms > 1e-10, norms, 1.0) * disp
-
-        base = offset
-        all_V.append(verts)
-        all_F.append([base, base + 1, base + 2])
-        offset += 3
-
-    if not all_V:
-        # Empty frame: return minimal sphere
+    if n_triangles <= 0:
         V_s, F_s = create_sphere_mesh(1)
         return V_s * base_radius, F_s
 
-    V_out = np.vstack(all_V)
-    F_out = np.vstack(all_F)
-    return V_out, F_out
+    red_face_indices = tri_order[:n_triangles]
+    red_faces = F_bunny[red_face_indices]  # (n_tri, 3)
+
+    # Collect unique vertices and build old_idx -> new_idx mapping
+    used_verts = np.unique(red_faces.ravel())
+    old_to_new = np.full(len(V_bunny), -1, dtype=int)
+    old_to_new[used_verts] = np.arange(len(used_verts))
+
+    # Map each vertex to sphere: position = normal * (1 + displacement * geodesic_dist)
+    V_sphere = np.zeros((len(used_verts), 3))
+    for i, v_old in enumerate(used_verts):
+        n = vertex_normals[v_old]
+        d = vert_dist[v_old]
+        r = base_radius + displacement_scale * d
+        V_sphere[i] = n * r
+
+    # Remap face indices
+    F_sphere = old_to_new[red_faces]
+
+    return V_sphere, F_sphere
 
 
 def main():
@@ -256,7 +252,7 @@ def main():
     parser.add_argument(
         "--startvert",
         default="startvert.txt",
-        help="Path to file with starting vertex index (1-based)",
+        help="Path to file with starting vertex index (0-based)",
     )
     parser.add_argument(
         "--outdir",
@@ -282,15 +278,14 @@ def main():
     (base / "bunny").mkdir(exist_ok=True)
     (base / "sphere").mkdir(exist_ok=True)
 
-    # Load mesh and start vertex
+    # Load mesh and start vertex (0-based)
     V, F = load_obj(args.bunny)
     with open(args.startvert) as f:
-        start_vert_1based = int(f.read().strip())
-    start_vert = start_vert_1based - 1  # convert to 0-based
+        start_vert = int(f.read().strip())
 
     n_faces = len(F)
     print(f"Loaded {len(V)} vertices, {n_faces} faces")
-    print(f"Start vertex: {start_vert_1based} (0-based: {start_vert})")
+    print(f"Start vertex: {start_vert} (0-based)")
 
     # Geodesic distances
     print("Computing geodesic distances (heat method)...")
@@ -299,7 +294,7 @@ def main():
     tri_order = np.argsort(tri_dist)
     print("Done.")
 
-    face_normals = compute_face_normals(V, F)
+    vertex_normals = compute_vertex_normals(V, F)
 
     # Frame indices: logarithmic spacing so we see more action early
     frame_indices = np.linspace(0, 1, args.frames) ** 0.7
@@ -330,12 +325,12 @@ def main():
             mtllib="materials.mtl",
         )
 
-        # Sphere frame: Gauss map with displacement
+        # Sphere frame: Gauss map with displacement (continuous surface via vertex normals)
         V_s, F_s = build_gauss_sphere_frame(
             V,
             F,
-            face_normals,
-            tri_dist,
+            vertex_normals,
+            vert_dist,
             tri_order,
             n_tri,
             displacement_scale=args.displacement,
