@@ -20,6 +20,9 @@ Options:
 - `--frames 120` — Number of frames (default 120 for 10s at 12fps)
 - `--outdir frames` — Output directory
 - `--displacement 0.12` — Normal displacement scale for multiply-covered regions on the sphere
+- `--max-edge 0.12` — Max edge length on Gauss sphere before subdivision (reduces cutting/self-intersection)
+
+The animation is parameterized by geodesic radius: time increases roughly proportionally to the flood-fill radius.
 
 Output:
 - `frames/bunny/bunny_XXXX.obj` — Full bunny with red (flood-filled) and gray regions

@@ -197,6 +197,80 @@ def create_sphere_mesh( subdivisions: int = 3) -> tuple[np.ndarray, np.ndarray]:
     return V, F
 
 
+def _spherical_edge_midpoint(p_a: np.ndarray, p_b: np.ndarray) -> np.ndarray:
+    """
+    Compute midpoint on the spherical arc between p_a and p_b.
+    Each p = r * n (radius * unit direction). We interpolate radius linearly
+    and direction via angle bisector (n_a + n_b normalized) for spherical approx.
+    """
+    r_a = np.linalg.norm(p_a)
+    r_b = np.linalg.norm(p_b)
+    n_a = p_a / (r_a + 1e-12)
+    n_b = p_b / (r_b + 1e-12)
+    r_mid = (r_a + r_b) / 2
+    n_sum = n_a + n_b
+    n_len = np.linalg.norm(n_sum)
+    if n_len < 1e-10:
+        # Opposite directions: use average position, project to sphere of r_mid
+        p_mid = (p_a + p_b) / 2
+        p_len = np.linalg.norm(p_mid)
+        return p_mid / (p_len + 1e-12) * r_mid if p_len > 1e-12 else n_a * r_mid
+    n_mid = n_sum / n_len
+    return n_mid * r_mid
+
+
+def _subdivide_sphere_mesh(
+    V: np.ndarray, F: np.ndarray, max_edge_length: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Subdivide triangles with edges longer than max_edge_length.
+    Uses consistent edge splitting so shared edges get the same new vertex.
+    """
+    V = list(V)
+    F = list(F)
+    edge_mid_cache: dict[tuple[int, int], int] = {}
+
+    def get_midpoint(ia: int, ib: int) -> int:
+        key = (min(ia, ib), max(ia, ib))
+        if key not in edge_mid_cache:
+            p_mid = _spherical_edge_midpoint(
+                np.array(V[ia]), np.array(V[ib])
+            )
+            idx = len(V)
+            V.append(p_mid)
+            edge_mid_cache[key] = idx
+        return edge_mid_cache[key]
+
+    max_iter = 20
+    for _ in range(max_iter):
+        to_split = []
+        for i, (a, b, c) in enumerate(F):
+            lab = np.linalg.norm(np.array(V[b]) - np.array(V[a]))
+            lbc = np.linalg.norm(np.array(V[c]) - np.array(V[b]))
+            lca = np.linalg.norm(np.array(V[a]) - np.array(V[c]))
+            if max(lab, lbc, lca) > max_edge_length:
+                to_split.append((i, a, b, c, lab, lbc, lca))
+        if not to_split:
+            break
+        # Process splits (reverse order to preserve indices)
+        for i, a, b, c, lab, lbc, lca in reversed(to_split):
+            max_len = max(lab, lbc, lca)
+            if max_len == lab:
+                m = get_midpoint(a, b)
+                F[i] = [a, m, c]
+                F.append([m, b, c])
+            elif max_len == lbc:
+                m = get_midpoint(b, c)
+                F[i] = [a, b, m]
+                F.append([a, m, c])
+            else:
+                m = get_midpoint(c, a)
+                F[i] = [a, b, m]
+                F.append([b, c, m])
+
+    return np.array(V), np.array(F)
+
+
 def build_gauss_sphere_frame(
     V_bunny: np.ndarray,
     F_bunny: np.ndarray,
@@ -206,13 +280,14 @@ def build_gauss_sphere_frame(
     n_triangles: int,
     displacement_scale: float = 0.15,
     base_radius: float = 1.0,
+    max_edge_length: float = 0.12,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build a continuous mesh for the Gauss map on the sphere.
 
     Uses vertex normals so triangles that share an edge on the bunny map to
-    spherical triangles that share an edge. Displacement along the normal
-    is proportional to geodesic distance to show multiply-covered regions.
+    spherical triangles that share an edge. Subdivides long edges so triangles
+    better approximate spherical arcs (avoiding cutting into sphere/self-intersection).
     """
     if n_triangles <= 0:
         V_s, F_s = create_sphere_mesh(1)
@@ -236,6 +311,11 @@ def build_gauss_sphere_frame(
 
     # Remap face indices
     F_sphere = old_to_new[red_faces]
+
+    # Subdivide long edges for better spherical approximation
+    V_sphere, F_sphere = _subdivide_sphere_mesh(
+        V_sphere, F_sphere, max_edge_length
+    )
 
     return V_sphere, F_sphere
 
@@ -271,6 +351,12 @@ def main():
         default=0.12,
         help="Normal displacement scale for Gauss sphere multiply-cover",
     )
+    parser.add_argument(
+        "--max-edge",
+        type=float,
+        default=0.12,
+        help="Max edge length on Gauss sphere before subdivision",
+    )
     args = parser.parse_args()
 
     base = Path(args.outdir)
@@ -296,16 +382,22 @@ def main():
 
     vertex_normals = compute_vertex_normals(V, F)
 
-    # Frame indices: logarithmic spacing so we see more action early
-    frame_indices = np.linspace(0, 1, args.frames) ** 0.7
-    frame_indices = (frame_indices * (n_faces - 1)).astype(int)
-    frame_indices = np.unique(np.clip(frame_indices, 0, n_faces - 1))
+    # Reparameterize by geodesic radius: time ∝ radius
+    max_radius = float(np.max(tri_dist))
+    sorted_tri_dist = tri_dist[tri_order]
+    # For each frame fi, t = fi/(frames-1), target_radius = t * max_radius
+    # n_tri = count of triangles with tri_dist <= target_radius
+    frame_times = np.linspace(0, 1, args.frames)
+    target_radii = frame_times * max_radius
+    n_tris_per_frame = np.searchsorted(sorted_tri_dist, target_radii, side="right")
+    # Ensure first frame has at least 1 triangle, last has all
+    n_tris_per_frame = np.clip(n_tris_per_frame, 1, n_faces)
+    n_tris_per_frame[-1] = n_faces  # Last frame always complete
 
-    print(f"Writing {len(frame_indices)} frames...")
+    print(f"Writing {args.frames} frames (parameterized by geodesic radius)...")
 
-    for fi, last_idx in enumerate(frame_indices):
-        n_tri = int(last_idx) + 1  # number of triangles to include
-        n_tri = min(n_tri, n_faces)
+    for fi in range(args.frames):
+        n_tri = int(n_tris_per_frame[fi])
 
         # Bunny frame: full mesh with gray/red groups
         red_faces = set(tri_order[:n_tri])
@@ -334,12 +426,13 @@ def main():
             tri_order,
             n_tri,
             displacement_scale=args.displacement,
+            max_edge_length=args.max_edge,
         )
         sphere_path = base / "sphere" / f"sphere_{fi:04d}.obj"
         write_obj(str(sphere_path), V_s, F_s)
 
         if (fi + 1) % 20 == 0 or fi == 0:
-            print(f"  Frame {fi + 1}/{len(frame_indices)}: {n_tri} triangles")
+            print(f"  Frame {fi + 1}/{args.frames}: {n_tri} triangles (r={target_radii[fi]:.4f})")
 
     # Write MTL for bunny (gray and red materials)
     mtl_path = base / "bunny" / "materials.mtl"
