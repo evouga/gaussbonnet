@@ -57,6 +57,9 @@ def preload_meshes():
             obj = bpy.context.active_object
             mesh = obj.data
             mesh.use_fake_user = True  # Keep mesh alive after object removal
+            for f in mesh.polygons:
+                f.use_smooth = True
+
             mesh_cache_bunny.append(mesh)
             bpy.data.objects.remove(obj)
         else:
@@ -66,6 +69,9 @@ def preload_meshes():
             obj = bpy.context.active_object
             mesh = obj.data
             mesh.use_fake_user = True
+            for f in mesh.polygons:
+                f.use_smooth = True
+
             mesh_cache_sphere.append(mesh)
             bpy.data.objects.remove(obj)
         else:
@@ -83,6 +89,7 @@ def frame_change_handler(scene, depsgraph):
     sphere_obj = bpy.data.objects.get("GaussSphere")
     if bunny_obj and mesh_cache_bunny[frame]:
         bunny_obj.data = mesh_cache_bunny[frame]
+
     if sphere_obj and mesh_cache_sphere[frame]:
         sphere_obj.data = mesh_cache_sphere[frame]
         # Re-apply two-sided material: swapping mesh data replaces materials
@@ -90,7 +97,6 @@ def frame_change_handler(scene, depsgraph):
         if sphere_mat:
             sphere_obj.data.materials.clear()
             sphere_obj.data.materials.append(sphere_mat)
-
 
 def clear_scene():
     bpy.ops.object.select_all(action="SELECT")
@@ -252,8 +258,8 @@ def main():
     scene.camera = cam
 
     # Frame handler
-    if frame_change_handler not in bpy.app.handlers.frame_change_pre:
-        bpy.app.handlers.frame_change_pre.append(frame_change_handler)
+    bpy.app.handlers.frame_change_pre.clear()
+    bpy.app.handlers.frame_change_pre.append(frame_change_handler)
 
     # Smooth shading for all mesh objects
     bpy.ops.object.select_all(action="DESELECT")

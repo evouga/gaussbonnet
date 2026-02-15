@@ -411,7 +411,7 @@ def build_gauss_sphere_frame(
     displacement_scale: float = 0.15,
     base_radius: float = 1.0,
     max_edge_length: float = 0.12,
-    layer_jump: float = 0.08,
+    layer_jump: float = 0.02,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build a continuous mesh for the Gauss map on the sphere.
@@ -561,7 +561,7 @@ def main():
     parser.add_argument(
         "--layer-jump",
         type=float,
-        default=0.08,
+        default=0.02,
         help="Discrete displacement jump between layers at orientation flips",
     )
     parser.add_argument(
