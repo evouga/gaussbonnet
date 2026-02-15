@@ -22,8 +22,9 @@ Options:
 - `--displacement 0.12` — Normal displacement scale for multiply-covered regions on the sphere
 - `--max-edge 0.12` — Max edge length on Gauss sphere before subdivision (reduces cutting/self-intersection)
 - `--layer-jump 0.08` — Discrete displacement jump between layers at orientation flips (reduces clipping)
+- `--orientation-penalty 0.3` — Dijkstra penalty when crossing to opposite Gauss map orientation (reduces curvature sign flips)
 
-The animation is parameterized by geodesic radius: time increases roughly proportionally to the flood-fill radius.
+The flood-fill uses Dijkstra: cost = geodesic distance change + orientation penalty when crossing curvature boundaries. Time increases roughly proportionally to Dijkstra cost.
 
 Output:
 - `frames/bunny/bunny_XXXX.obj` — Full bunny with red (flood-filled) and gray regions

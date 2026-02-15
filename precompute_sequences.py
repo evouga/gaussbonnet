@@ -11,17 +11,24 @@ Precompute OBJ sequences for the Gauss-Bonnet theorem animation.
 """
 
 import argparse
-import os
+import heapq
 from pathlib import Path
 
 import numpy as np
 import potpourri3d as pp3d
+import trimesh
 
 
 def load_obj(path: str) -> tuple[np.ndarray, np.ndarray]:
     """Load OBJ mesh; returns V (Nx3), F (Mx3) with 0-based indices."""
     V, F = pp3d.read_mesh(path)
     return V, F
+
+
+def loop_subdivide(V: np.ndarray, F: np.ndarray, iterations: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    """Apply Loop subdivision to upsample and smooth the mesh."""
+    V_new, F_new = trimesh.remesh.subdivide_loop(V, F, iterations=iterations)
+    return np.array(V_new), np.array(F_new)
 
 
 def compute_face_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
@@ -281,6 +288,97 @@ def _build_edge_face_map(F: np.ndarray) -> dict[tuple[int, int], list[int]]:
     return edge_faces
 
 
+def _build_face_neighbors(F: np.ndarray, edge_faces: dict) -> list[list[int]]:
+    """Precompute face_neighbors[fi] = list of neighbor face indices."""
+    n_faces = len(F)
+    face_neighbors: list[set[int]] = [set() for _ in range(n_faces)]
+    for faces in edge_faces.values():
+        for fi in faces:
+            for fj in faces:
+                if fi != fj:
+                    face_neighbors[fi].add(fj)
+    return [list(s) for s in face_neighbors]
+
+
+def _compute_gauss_normals_layer0(
+    F: np.ndarray,
+    vertex_normals: np.ndarray,
+    vert_dist: np.ndarray,
+    base_radius: float,
+    displacement_scale: float,
+    layer_jump: float,
+) -> np.ndarray:
+    """Precompute Gauss map face normals at layer 0 for all faces (vectorized)."""
+    r = base_radius + displacement_scale * vert_dist
+    p0 = vertex_normals[F[:, 0]] * r[F[:, 0]].reshape(-1, 1)
+    p1 = vertex_normals[F[:, 1]] * r[F[:, 1]].reshape(-1, 1)
+    p2 = vertex_normals[F[:, 2]] * r[F[:, 2]].reshape(-1, 1)
+    n = np.cross(p1 - p0, p2 - p0)
+    ln = np.linalg.norm(n, axis=1, keepdims=True)
+    ln = np.where(ln > 1e-12, ln, 1.0)
+    normals = n / ln
+    # Fallback for degenerate faces
+    degenerate = np.linalg.norm(n, axis=1) < 1e-12
+    normals[degenerate] = vertex_normals[F[degenerate, 0]]
+    return normals
+
+
+def _dijkstra_triangle_order(
+    F: np.ndarray,
+    tri_dist: np.ndarray,
+    face_neighbors: list[list[int]],
+    gauss_normals: np.ndarray,
+    start_vert: int,
+    orientation_penalty: float,
+) -> np.ndarray:
+    """
+    Order triangles by Dijkstra from source triangles containing start_vert.
+    Edge cost = max(0, tri_dist[neighbor] - tri_dist[current]) + orientation_penalty if orientations differ.
+    """
+    n_faces = len(F)
+    # Source faces: those containing start_vert
+    sources = [fi for fi in range(n_faces) if start_vert in F[fi]]
+    if not sources:
+        sources = [np.argmin(tri_dist)]
+
+    dist = np.full(n_faces, np.inf)
+    for s in sources:
+        dist[s] = 0.0
+
+    pq = [(0.0, s) for s in sources]
+    heapq.heapify(pq)
+    visited = np.zeros(n_faces, dtype=bool)
+    order: list[int] = []
+
+    while pq and len(order) < n_faces:
+        d, fi = heapq.heappop(pq)
+        if visited[fi]:
+            continue
+        visited[fi] = True
+        order.append(fi)
+
+        n_self = gauss_normals[fi]
+        for nfi in face_neighbors[fi]:
+            if visited[nfi]:
+                continue
+            geo_cost = max(0.0, float(tri_dist[nfi] - tri_dist[fi]))
+            n_neighbor = gauss_normals[nfi]
+            orient_penalty = orientation_penalty if np.dot(n_self, n_neighbor) < -0.01 else 0.0
+            edge_cost = geo_cost + orient_penalty
+            new_dist = dist[fi] + edge_cost
+            if new_dist < dist[nfi]:
+                dist[nfi] = new_dist
+                heapq.heappush(pq, (new_dist, nfi))
+
+    # Add any unvisited faces (disconnected components)
+    for fi in range(n_faces):
+        if not visited[fi]:
+            order.append(fi)
+            dist[fi] = np.inf  # Never reached
+
+    return np.array(order), dist
+
+
 def _gauss_face_normal(
     vertex_normals: np.ndarray,
     vert_dist: np.ndarray,
@@ -308,6 +406,8 @@ def build_gauss_sphere_frame(
     vert_dist: np.ndarray,
     tri_order: np.ndarray,
     n_triangles: int,
+    face_neighbors: list[list[int]],
+    edge_faces: dict,
     displacement_scale: float = 0.15,
     base_radius: float = 1.0,
     max_edge_length: float = 0.12,
@@ -324,11 +424,10 @@ def build_gauss_sphere_frame(
         return V_s * base_radius, F_s
 
     red_face_indices = tri_order[:n_triangles]
-    edge_faces = _build_edge_face_map(F_bunny)
+    red_set = set(red_face_indices)
 
     # Assign layer index to each red face (in add order)
     layer_index = np.full(len(F_bunny), -1, dtype=int)
-    red_set = set(red_face_indices)
     normal_cache: dict[tuple[int, int], np.ndarray] = {}
 
     def get_face_normal(face_idx: int, L: int) -> np.ndarray:
@@ -342,15 +441,10 @@ def build_gauss_sphere_frame(
 
     for idx in range(n_triangles):
         fi = red_face_indices[idx]
-        face = F_bunny[fi]
-        neighbors: list[tuple[int, int]] = []  # (nfi, layer)
-
-        for ei in range(3):
-            a, b = face[ei], face[(ei + 1) % 3]
-            key = (min(a, b), max(a, b))
-            for nfi in edge_faces.get(key, []):
-                if nfi != fi and nfi in red_set and layer_index[nfi] >= 0:
-                    neighbors.append((nfi, layer_index[nfi]))
+        neighbors: list[tuple[int, int]] = [
+            (nfi, layer_index[nfi]) for nfi in face_neighbors[fi]
+            if nfi in red_set and layer_index[nfi] >= 0
+        ]
 
         if not neighbors:
             layer_index[fi] = 0
@@ -470,6 +564,12 @@ def main():
         default=0.08,
         help="Discrete displacement jump between layers at orientation flips",
     )
+    parser.add_argument(
+        "--orientation-penalty",
+        type=float,
+        default=0.3,
+        help="Dijkstra penalty when crossing to opposite Gauss map orientation",
+    )
     args = parser.parse_args()
 
     base = Path(args.outdir)
@@ -482,32 +582,52 @@ def main():
     with open(args.startvert) as f:
         start_vert = int(f.read().strip())
 
+    # Loop subdivision: upsample and smooth
+    print("Applying Loop subdivision (1 iteration)...")
+    V, F = loop_subdivide(V, F, iterations=1)
     n_faces = len(F)
-    print(f"Loaded {len(V)} vertices, {n_faces} faces")
+    print(f"Loaded {len(V)} vertices, {n_faces} faces (after subdivision)")
     print(f"Start vertex: {start_vert} (0-based)")
 
     # Geodesic distances
     print("Computing geodesic distances (heat method)...")
     vert_dist = compute_triangle_geodesic_distances(V, F, start_vert)
     tri_dist = triangle_distance_from_vertices(vert_dist, F)
-    tri_order = np.argsort(tri_dist)
     print("Done.")
 
+    # Precompute adjacency and Gauss normals
+    print("Precomputing adjacency and Gauss map normals...")
     vertex_normals = compute_vertex_normals(V, F)
+    edge_faces = _build_edge_face_map(F)
+    face_neighbors = _build_face_neighbors(F, edge_faces)
+    gauss_normals = _compute_gauss_normals_layer0(
+        F, vertex_normals, vert_dist,
+        base_radius=1.0, displacement_scale=args.displacement, layer_jump=args.layer_jump
+    )
+    print("Done.")
 
-    # Reparameterize by geodesic radius: time ∝ radius
-    max_radius = float(np.max(tri_dist))
-    sorted_tri_dist = tri_dist[tri_order]
-    # For each frame fi, t = fi/(frames-1), target_radius = t * max_radius
-    # n_tri = count of triangles with tri_dist <= target_radius
+    # Dijkstra ordering: prefer same orientation before crossing curvature boundaries
+    print("Running Dijkstra for triangle ordering...")
+    tri_order, dijkstra_dist = _dijkstra_triangle_order(
+        F, tri_dist, face_neighbors, gauss_normals,
+        start_vert, args.orientation_penalty
+    )
+    # Costs in Dijkstra exploration order (roughly increasing)
+    costs_in_order = np.where(
+        np.isfinite(dijkstra_dist[tri_order]),
+        dijkstra_dist[tri_order],
+        np.inf
+    )
+    max_cost = float(np.max(dijkstra_dist[np.isfinite(dijkstra_dist)])) if np.any(np.isfinite(dijkstra_dist)) else 1.0
+
+    # Reparameterize by cost: time ∝ cost (Dijkstra exploration)
     frame_times = np.linspace(0, 1, args.frames)
-    target_radii = frame_times * max_radius
-    n_tris_per_frame = np.searchsorted(sorted_tri_dist, target_radii, side="right")
-    # Ensure first frame has at least 1 triangle, last has all
+    target_costs = frame_times * max_cost
+    n_tris_per_frame = np.searchsorted(costs_in_order, target_costs, side="right")
     n_tris_per_frame = np.clip(n_tris_per_frame, 1, n_faces)
-    n_tris_per_frame[-1] = n_faces  # Last frame always complete
+    n_tris_per_frame[-1] = n_faces
 
-    print(f"Writing {args.frames} frames (parameterized by geodesic radius)...")
+    print(f"Writing {args.frames} frames (parameterized by Dijkstra cost)...")
 
     for fi in range(args.frames):
         n_tri = int(n_tris_per_frame[fi])
@@ -538,6 +658,8 @@ def main():
             vert_dist,
             tri_order,
             n_tri,
+            face_neighbors,
+            edge_faces,
             displacement_scale=args.displacement,
             max_edge_length=args.max_edge,
             layer_jump=args.layer_jump,
@@ -546,7 +668,7 @@ def main():
         write_obj(str(sphere_path), V_s, F_s)
 
         if (fi + 1) % 20 == 0 or fi == 0:
-            print(f"  Frame {fi + 1}/{args.frames}: {n_tri} triangles (r={target_radii[fi]:.4f})")
+            print(f"  Frame {fi + 1}/{args.frames}: {n_tri} triangles (cost={target_costs[fi]:.2f})")
 
     # Write MTL for bunny (base/turquoise and red materials)
     mtl_path = base / "bunny" / "materials.mtl"
