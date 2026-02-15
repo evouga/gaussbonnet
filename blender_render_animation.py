@@ -19,14 +19,14 @@ import math
 from pathlib import Path
 
 # === CONFIGURATION ===
-FRAMES_DIR = Path(__file__).parent / "frames"
+FRAMES_DIR = Path(__file__).parent.parent.parent / "frames"
 BUNNY_SEQ = FRAMES_DIR / "bunny"
 SPHERE_SEQ = FRAMES_DIR / "sphere"
 NUM_FRAMES = None  # Auto-detect from frames/bunny/*.obj count
 FPS = 12
 # 50% closer than before (was 5 units apart, now 2.5)
-BUNNY_OFFSET = (-1.25, 0, 0)
-SPHERE_OFFSET = (1.25, 0, 0)
+BUNNY_OFFSET = (-1.4, 0, 0)
+SPHERE_OFFSET = (1.4, 0, 0)
 SPHERE_SCALE = 0.8  # Sphere at 80% of previous size
 
 # Preloaded mesh cache: mesh_cache_bunny[i], mesh_cache_sphere[i]
@@ -181,8 +181,8 @@ def main():
         math.sqrt((v.x - center[0]) ** 2 + (v.y - center[1]) ** 2 + (v.z - center[2]) ** 2)
         for v in verts
     )
-    # Target: bunny bounding sphere = sphere_radius / 0.7
-    bunny_scale = (SPHERE_SCALE / 0.7) / r_bunny
+    # Target: bunny bounding sphere = sphere_radius / 0.5
+    bunny_scale = (SPHERE_SCALE / 0.5) / r_bunny
     bunny_obj.scale = (bunny_scale,) * 3
     # Materials from OBJ mtl are usually auto-assigned; add fallbacks if needed
     if not bunny_obj.data.materials:
@@ -213,9 +213,9 @@ def main():
     wire_sphere.display_type = "WIRE"
 
     # Camera - frame bunny (left) and sphere (right) nicely
-    bpy.ops.object.camera_add(location=(0, -4.5, 2.8))
+    bpy.ops.object.camera_add(location=(0, -6.3, 4.0))
     cam = bpy.context.active_object
-    cam.rotation_euler = (1.15, 0, 0)
+    cam.rotation_euler = (1.05, 0, 0)
 
     # Environment light
     if bpy.context.scene.world is None:
@@ -229,7 +229,7 @@ def main():
         out = next(n for n in nt.nodes if n.type == "OUTPUT_WORLD")
         nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
     bg.inputs["Color"].default_value = (0.7, 0.75, 0.8, 1.0)
-    bg.inputs["Strength"].default_value = 0.4
+    bg.inputs["Strength"].default_value = 0.1
 
     # Lights
     bpy.ops.object.light_add(type="AREA", location=(5, -5, 8))
