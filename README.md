@@ -23,6 +23,7 @@ Options:
 - `--max-edge 0.12` — Max edge length on Gauss sphere before subdivision (reduces cutting/self-intersection)
 - `--layer-jump 0.08` — Discrete displacement jump between layers at orientation flips (reduces clipping)
 - `--orientation-penalty 0.3` — Dijkstra penalty when crossing to opposite Gauss map orientation (reduces curvature sign flips)
+- `--min-area-ratio 1e-4` — Exclude/collapse sliver triangles (area < ratio × median) to reduce visual artifacts
 
 The flood-fill uses Dijkstra: cost = geodesic distance change + orientation penalty when crossing curvature boundaries. Time increases roughly proportionally to Dijkstra cost.
 

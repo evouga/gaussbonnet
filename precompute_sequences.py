@@ -300,6 +300,72 @@ def _build_face_neighbors(F: np.ndarray, edge_faces: dict) -> list[list[int]]:
     return [list(s) for s in face_neighbors]
 
 
+def _compute_spherical_face_areas(
+    F: np.ndarray,
+    vertex_normals: np.ndarray,
+    vert_dist: np.ndarray,
+    base_radius: float,
+    displacement_scale: float,
+) -> np.ndarray:
+    """Precompute spherical triangle areas (Gauss map at layer 0) for each bunny face."""
+    r = base_radius + displacement_scale * vert_dist
+    p0 = vertex_normals[F[:, 0]] * r[F[:, 0]].reshape(-1, 1)
+    p1 = vertex_normals[F[:, 1]] * r[F[:, 1]].reshape(-1, 1)
+    p2 = vertex_normals[F[:, 2]] * r[F[:, 2]].reshape(-1, 1)
+    # Area = 0.5 * |cross(p1-p0, p2-p0)|
+    cross = np.cross(p1 - p0, p2 - p0)
+    areas = 0.5 * np.linalg.norm(cross, axis=1)
+    return areas
+
+
+def _remove_slivers_by_collapse(
+    V: np.ndarray, F: np.ndarray, min_area_ratio: float = 1e-4
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Remove sliver triangles via iterative edge collapse.
+    Collapses shortest edge of faces with area < min_area_ratio * median_area.
+    Deterministic for temporal coherence.
+    """
+    V = np.array(V, dtype=float)
+    F = np.array(F, dtype=int)
+
+    def edge_len(a: int, b: int) -> float:
+        return np.linalg.norm(V[b] - V[a])
+
+    def compute_areas(F_arr: np.ndarray) -> np.ndarray:
+        e1 = V[F_arr[:, 1]] - V[F_arr[:, 0]]
+        e2 = V[F_arr[:, 2]] - V[F_arr[:, 0]]
+        return 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1)
+
+    max_iter = 50
+    for _ in range(max_iter):
+        areas = compute_areas(F)
+        median_a = np.median(areas[areas > 1e-12]) if np.any(areas > 1e-12) else 1e-6
+        threshold = min_area_ratio * median_a
+        slivers = np.where(areas < threshold)[0]
+        if len(slivers) == 0:
+            break
+
+        fi = int(slivers[0])
+        a, b, c = F[fi]
+        lab, lbc, lca = edge_len(a, b), edge_len(b, c), edge_len(c, a)
+        if lab <= lbc and lab <= lca:
+            v_remove, v_keep = b, a
+        elif lbc <= lab and lbc <= lca:
+            v_remove, v_keep = c, b
+        else:
+            v_remove, v_keep = a, c
+
+        V[v_keep] = 0.5 * (V[v_keep] + V[v_remove])
+        F[F == v_remove] = v_keep
+        degenerate = (F[:, 0] == F[:, 1]) | (F[:, 1] == F[:, 2]) | (F[:, 0] == F[:, 2])
+        F = F[~degenerate]
+        if len(F) == 0:
+            break
+
+    return V, F
+
+
 def _compute_gauss_normals_layer0(
     F: np.ndarray,
     vertex_normals: np.ndarray,
@@ -330,7 +396,8 @@ def _dijkstra_triangle_order(
     gauss_normals: np.ndarray,
     start_vert: int,
     orientation_penalty: float,
-) -> np.ndarray:
+    sliver_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Order triangles by Dijkstra from source triangles containing start_vert.
     Edge cost = max(0, tri_dist[neighbor] - tri_dist[current]) + orientation_penalty if orientations differ.
@@ -355,7 +422,8 @@ def _dijkstra_triangle_order(
         if visited[fi]:
             continue
         visited[fi] = True
-        order.append(fi)
+        if sliver_mask is None or not sliver_mask[fi]:
+            order.append(fi)
 
         n_self = gauss_normals[fi]
         for nfi in face_neighbors[fi]:
@@ -370,9 +438,9 @@ def _dijkstra_triangle_order(
                 dist[nfi] = new_dist
                 heapq.heappush(pq, (new_dist, nfi))
 
-    # Add any unvisited faces (disconnected components)
+    # Add any unvisited faces (disconnected components), excluding slivers
     for fi in range(n_faces):
-        if not visited[fi]:
+        if not visited[fi] and (sliver_mask is None or not sliver_mask[fi]):
             order.append(fi)
             dist[fi] = np.inf  # Never reached
 
@@ -412,6 +480,7 @@ def build_gauss_sphere_frame(
     base_radius: float = 1.0,
     max_edge_length: float = 0.12,
     layer_jump: float = 0.02,
+    min_area_ratio: float = 1e-4,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build a continuous mesh for the Gauss map on the sphere.
@@ -518,6 +587,9 @@ def build_gauss_sphere_frame(
     # Subdivide long edges for better spherical approximation
     V_out, F_out = _subdivide_sphere_mesh(V_out, F_out, max_edge_length)
 
+    # Remove sliver triangles (causes visual artifacts)
+    V_out, F_out = _remove_slivers_by_collapse(V_out, F_out, min_area_ratio=min_area_ratio)
+
     return V_out, F_out
 
 
@@ -570,6 +642,12 @@ def main():
         default=0.3,
         help="Dijkstra penalty when crossing to opposite Gauss map orientation",
     )
+    parser.add_argument(
+        "--min-area-ratio",
+        type=float,
+        default=1e-4,
+        help="Exclude/collapse triangles with area < this ratio of median (sliver removal)",
+    )
     args = parser.parse_args()
 
     base = Path(args.outdir)
@@ -604,13 +682,23 @@ def main():
         F, vertex_normals, vert_dist,
         base_radius=1.0, displacement_scale=args.displacement, layer_jump=args.layer_jump
     )
+    # Precompute sliver mask: exclude bunny triangles that map to near-zero area on sphere
+    spherical_areas = _compute_spherical_face_areas(
+        F, vertex_normals, vert_dist,
+        base_radius=1.0, displacement_scale=args.displacement
+    )
+    median_area = np.median(spherical_areas[spherical_areas > 1e-12])
+    sliver_mask = spherical_areas < (args.min_area_ratio * median_area)
+    n_slivers = int(np.sum(sliver_mask))
+    if n_slivers > 0:
+        print(f"Excluding {n_slivers} sliver triangles from flood-fill")
     print("Done.")
 
     # Dijkstra ordering: prefer same orientation before crossing curvature boundaries
     print("Running Dijkstra for triangle ordering...")
     tri_order, dijkstra_dist = _dijkstra_triangle_order(
         F, tri_dist, face_neighbors, gauss_normals,
-        start_vert, args.orientation_penalty
+        start_vert, args.orientation_penalty, sliver_mask
     )
     # Costs in Dijkstra exploration order (roughly increasing)
     costs_in_order = np.where(
@@ -624,8 +712,9 @@ def main():
     frame_times = np.linspace(0, 1, args.frames)
     target_costs = frame_times * max_cost
     n_tris_per_frame = np.searchsorted(costs_in_order, target_costs, side="right")
-    n_tris_per_frame = np.clip(n_tris_per_frame, 1, n_faces)
-    n_tris_per_frame[-1] = n_faces
+    n_valid = len(tri_order)
+    n_tris_per_frame = np.clip(n_tris_per_frame, 1, n_valid)
+    n_tris_per_frame[-1] = n_valid
 
     print(f"Writing {args.frames} frames (parameterized by Dijkstra cost)...")
 
@@ -663,6 +752,7 @@ def main():
             displacement_scale=args.displacement,
             max_edge_length=args.max_edge,
             layer_jump=args.layer_jump,
+            min_area_ratio=args.min_area_ratio,
         )
         sphere_path = base / "sphere" / f"sphere_{fi:04d}.obj"
         write_obj(str(sphere_path), V_s, F_s)
