@@ -271,6 +271,36 @@ def _subdivide_sphere_mesh(
     return np.array(V), np.array(F)
 
 
+def _build_edge_face_map(F: np.ndarray) -> dict[tuple[int, int], list[int]]:
+    """Map edge (min, max) -> list of face indices that use it."""
+    edge_faces: dict[tuple[int, int], list[int]] = {}
+    for fi, (a, b, c) in enumerate(F):
+        for u, v in [(a, b), (b, c), (c, a)]:
+            key = (min(u, v), max(u, v))
+            edge_faces.setdefault(key, []).append(fi)
+    return edge_faces
+
+
+def _gauss_face_normal(
+    vertex_normals: np.ndarray,
+    vert_dist: np.ndarray,
+    face: np.ndarray,
+    base_radius: float,
+    displacement_scale: float,
+    layer: int,
+    layer_jump: float,
+) -> np.ndarray:
+    """Unit normal of the spherical triangle (face normal on Gauss sphere)."""
+    def pos(v):
+        n = vertex_normals[v]
+        r = base_radius + displacement_scale * vert_dist[v] + layer_jump * layer
+        return n * r
+    p0, p1, p2 = pos(face[0]), pos(face[1]), pos(face[2])
+    n = np.cross(p1 - p0, p2 - p0)
+    ln = np.linalg.norm(n)
+    return n / (ln + 1e-12) if ln > 1e-12 else vertex_normals[face[0]]
+
+
 def build_gauss_sphere_frame(
     V_bunny: np.ndarray,
     F_bunny: np.ndarray,
@@ -281,43 +311,120 @@ def build_gauss_sphere_frame(
     displacement_scale: float = 0.15,
     base_radius: float = 1.0,
     max_edge_length: float = 0.12,
+    layer_jump: float = 0.08,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build a continuous mesh for the Gauss map on the sphere.
 
-    Uses vertex normals so triangles that share an edge on the bunny map to
-    spherical triangles that share an edge. Subdivides long edges so triangles
-    better approximate spherical arcs (avoiding cutting into sphere/self-intersection).
+    Uses vertex normals and layer indices to avoid clipping at orientation
+    flip boundaries. Quadrilaterals bridge edges between different layers.
     """
     if n_triangles <= 0:
         V_s, F_s = create_sphere_mesh(1)
         return V_s * base_radius, F_s
 
     red_face_indices = tri_order[:n_triangles]
-    red_faces = F_bunny[red_face_indices]  # (n_tri, 3)
+    edge_faces = _build_edge_face_map(F_bunny)
 
-    # Collect unique vertices and build old_idx -> new_idx mapping
-    used_verts = np.unique(red_faces.ravel())
-    old_to_new = np.full(len(V_bunny), -1, dtype=int)
-    old_to_new[used_verts] = np.arange(len(used_verts))
+    # Assign layer index to each red face (in add order)
+    layer_index = np.full(len(F_bunny), -1, dtype=int)
+    red_set = set(red_face_indices)
+    normal_cache: dict[tuple[int, int], np.ndarray] = {}
 
-    # Map each vertex to sphere: position = normal * (1 + displacement * geodesic_dist)
-    V_sphere = np.zeros((len(used_verts), 3))
-    for i, v_old in enumerate(used_verts):
-        n = vertex_normals[v_old]
-        d = vert_dist[v_old]
-        r = base_radius + displacement_scale * d
-        V_sphere[i] = n * r
+    def get_face_normal(face_idx: int, L: int) -> np.ndarray:
+        key = (face_idx, L)
+        if key not in normal_cache:
+            normal_cache[key] = _gauss_face_normal(
+                vertex_normals, vert_dist, F_bunny[face_idx],
+                base_radius, displacement_scale, L, layer_jump
+            )
+        return normal_cache[key]
 
-    # Remap face indices
-    F_sphere = old_to_new[red_faces]
+    for idx in range(n_triangles):
+        fi = red_face_indices[idx]
+        face = F_bunny[fi]
+        neighbors: list[tuple[int, int]] = []  # (nfi, layer)
+
+        for ei in range(3):
+            a, b = face[ei], face[(ei + 1) % 3]
+            key = (min(a, b), max(a, b))
+            for nfi in edge_faces.get(key, []):
+                if nfi != fi and nfi in red_set and layer_index[nfi] >= 0:
+                    neighbors.append((nfi, layer_index[nfi]))
+
+        if not neighbors:
+            layer_index[fi] = 0
+        else:
+            # Compare orientation with each neighbor (at neighbor's layer)
+            same_orientation_layers: list[int] = []
+            for nfi, nl in neighbors:
+                n_self = get_face_normal(fi, nl)
+                n_neighbor = get_face_normal(nfi, nl)
+                if np.dot(n_self, n_neighbor) >= -0.01:
+                    same_orientation_layers.append(nl)
+
+            if not same_orientation_layers:
+                # Opposite to ALL neighbors: increment layer
+                max_layer = max(nl for _, nl in neighbors)
+                layer_index[fi] = max_layer + 1
+            else:
+                # Same orientation as at least one: use lowest layer among those
+                layer_index[fi] = min(same_orientation_layers)
+
+    # Build mesh with vertex-per-(bunny_vertex, layer) and quads at layer boundaries
+    def vertex_position(v: int, L: int) -> np.ndarray:
+        n = vertex_normals[v]
+        r = base_radius + displacement_scale * vert_dist[v] + layer_jump * L
+        return n * r
+
+    vkey_to_idx: dict[tuple[int, int], int] = {}
+    V_sphere: list[np.ndarray] = []
+    F_sphere: list[tuple[int, int, int]] = []
+    processed_edges: set[tuple[tuple[int, int], int, int]] = set()
+
+    def get_vertex(v: int, L: int) -> int:
+        key = (v, L)
+        if key not in vkey_to_idx:
+            vkey_to_idx[key] = len(V_sphere)
+            V_sphere.append(vertex_position(v, L))
+        return vkey_to_idx[key]
+
+    for idx in range(n_triangles):
+        fi = red_face_indices[idx]
+        face = F_bunny[fi]
+        L = layer_index[fi]
+        ia = get_vertex(face[0], L)
+        ib = get_vertex(face[1], L)
+        ic = get_vertex(face[2], L)
+        F_sphere.append((ia, ib, ic))
+
+        # Add quads for edges shared with different-layer neighbors
+        for ei in range(3):
+            a, b = face[ei], face[(ei + 1) % 3]
+            key = (min(a, b), max(a, b))
+            for nfi in edge_faces.get(key, []):
+                if nfi != fi and nfi in red_set:
+                    nL = layer_index[nfi]
+                    if nL != L:
+                        lo, hi = min(L, nL), max(L, nL)
+                        edge_key = (key, lo, hi)
+                        if edge_key not in processed_edges:
+                            processed_edges.add(edge_key)
+                            v0_lo = get_vertex(a, lo)
+                            v1_lo = get_vertex(b, lo)
+                            v0_hi = get_vertex(a, hi)
+                            v1_hi = get_vertex(b, hi)
+                            # Quad (v0_lo, v1_lo, v1_hi, v0_hi) diagonalized
+                            F_sphere.append((v0_lo, v1_lo, v1_hi))
+                            F_sphere.append((v0_lo, v1_hi, v0_hi))
+
+    V_out = np.array(V_sphere)
+    F_out = np.array(F_sphere)
 
     # Subdivide long edges for better spherical approximation
-    V_sphere, F_sphere = _subdivide_sphere_mesh(
-        V_sphere, F_sphere, max_edge_length
-    )
+    V_out, F_out = _subdivide_sphere_mesh(V_out, F_out, max_edge_length)
 
-    return V_sphere, F_sphere
+    return V_out, F_out
 
 
 def main():
@@ -356,6 +463,12 @@ def main():
         type=float,
         default=0.12,
         help="Max edge length on Gauss sphere before subdivision",
+    )
+    parser.add_argument(
+        "--layer-jump",
+        type=float,
+        default=0.08,
+        help="Discrete displacement jump between layers at orientation flips",
     )
     args = parser.parse_args()
 
@@ -427,6 +540,7 @@ def main():
             n_tri,
             displacement_scale=args.displacement,
             max_edge_length=args.max_edge,
+            layer_jump=args.layer_jump,
         )
         sphere_path = base / "sphere" / f"sphere_{fi:04d}.obj"
         write_obj(str(sphere_path), V_s, F_s)

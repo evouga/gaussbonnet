@@ -21,6 +21,7 @@ Options:
 - `--outdir frames` — Output directory
 - `--displacement 0.12` — Normal displacement scale for multiply-covered regions on the sphere
 - `--max-edge 0.12` — Max edge length on Gauss sphere before subdivision (reduces cutting/self-intersection)
+- `--layer-jump 0.08` — Discrete displacement jump between layers at orientation flips (reduces clipping)
 
 The animation is parameterized by geodesic radius: time increases roughly proportionally to the flood-fill radius.
 

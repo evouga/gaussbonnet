@@ -85,6 +85,11 @@ def frame_change_handler(scene, depsgraph):
         bunny_obj.data = mesh_cache_bunny[frame]
     if sphere_obj and mesh_cache_sphere[frame]:
         sphere_obj.data = mesh_cache_sphere[frame]
+        # Re-apply two-sided material: swapping mesh data replaces materials
+        sphere_mat = bpy.data.materials.get("gauss_sphere")
+        if sphere_mat:
+            sphere_obj.data.materials.clear()
+            sphere_obj.data.materials.append(sphere_mat)
 
 
 def clear_scene():
