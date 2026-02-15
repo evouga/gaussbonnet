@@ -348,7 +348,7 @@ def main():
     parser.add_argument(
         "--displacement",
         type=float,
-        default=0.12,
+        default=0.24,
         help="Normal displacement scale for Gauss sphere multiply-cover",
     )
     parser.add_argument(
@@ -411,7 +411,7 @@ def main():
             V,
             F,
             groups=[
-                ("gray", gray_face_arr),
+                ("base", gray_face_arr),
                 ("red", red_face_arr),
             ],
             mtllib="materials.mtl",
@@ -434,12 +434,12 @@ def main():
         if (fi + 1) % 20 == 0 or fi == 0:
             print(f"  Frame {fi + 1}/{args.frames}: {n_tri} triangles (r={target_radii[fi]:.4f})")
 
-    # Write MTL for bunny (gray and red materials)
+    # Write MTL for bunny (base/turquoise and red materials)
     mtl_path = base / "bunny" / "materials.mtl"
     with open(mtl_path, "w") as f:
-        f.write("newmtl gray\n")
-        f.write("Kd 0.7 0.7 0.7\n")
-        f.write("Ka 0.2 0.2 0.2\n\n")
+        f.write("newmtl base\n")
+        f.write("Kd 0.4 0.85 0.9\n")
+        f.write("Ka 0.2 0.4 0.45\n\n")
         f.write("newmtl red\n")
         f.write("Kd 0.9 0.2 0.2\n")
         f.write("Ka 0.3 0.1 0.1\n")

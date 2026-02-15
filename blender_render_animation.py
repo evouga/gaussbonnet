@@ -27,7 +27,7 @@ FPS = 12
 # 50% closer than before (was 5 units apart, now 2.5)
 BUNNY_OFFSET = (-1.25, 0, 0)
 SPHERE_OFFSET = (1.25, 0, 0)
-SPHERE_SCALE = 1.0  # Sphere radius; bunny scaled so sphere is ~70% of bunny's bounding sphere
+SPHERE_SCALE = 0.8  # Sphere at 80% of previous size
 
 # Preloaded mesh cache: mesh_cache_bunny[i], mesh_cache_sphere[i]
 mesh_cache_bunny = []
@@ -93,17 +93,44 @@ def clear_scene():
 
 
 def create_materials():
-    gray = bpy.data.materials.new(name="gray")
-    gray.use_nodes = True
-    gray.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.65, 0.65, 0.65, 1.0)
-    gray.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.4
+    """Create materials including two-sided red/blue for Gauss sphere."""
+    base_mat = bpy.data.materials.new(name="base")
+    base_mat.use_nodes = True
+    base_mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.4, 0.85, 0.9, 1.0)
+    base_mat.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.4
 
-    red = bpy.data.materials.new(name="red")
-    red.use_nodes = True
-    red.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.9, 0.2, 0.2, 1.0)
-    red.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.3
+    red_mat = bpy.data.materials.new(name="red")
+    red_mat.use_nodes = True
+    red_mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.9, 0.2, 0.2, 1.0)
+    red_mat.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.3
 
-    return gray, red
+    # Two-sided material: red front, blue back (for fold-over visibility)
+    sphere_mat = bpy.data.materials.new(name="gauss_sphere")
+    sphere_mat.use_nodes = True
+    nt = sphere_mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    nodes.clear()
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (400, 0)
+    mix = nodes.new("ShaderNodeMixShader")
+    mix.location = (200, 0)
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.location = (-200, 0)
+    red_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    red_bsdf.location = (-200, 150)
+    red_bsdf.inputs["Base Color"].default_value = (0.9, 0.2, 0.2, 1.0)
+    red_bsdf.inputs["Roughness"].default_value = 0.3
+    blue_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    blue_bsdf.location = (-200, -150)
+    blue_bsdf.inputs["Base Color"].default_value = (0.2, 0.4, 0.9, 1.0)
+    blue_bsdf.inputs["Roughness"].default_value = 0.3
+    links.new(geom.outputs["Backfacing"], mix.inputs["Fac"])
+    links.new(red_bsdf.outputs["BSDF"], mix.inputs[1])
+    links.new(blue_bsdf.outputs["BSDF"], mix.inputs[2])
+    links.new(mix.outputs["Shader"], out.inputs["Surface"])
+
+    return base_mat, red_mat, sphere_mat
 
 
 def get_num_frames():
@@ -124,7 +151,7 @@ def main():
         return
 
     clear_scene()
-    gray_mat, red_mat = create_materials()
+    base_mat, red_mat, sphere_mat = create_materials()
 
     print("Preloading meshes...")
     preload_meshes()
@@ -154,22 +181,24 @@ def main():
     bunny_obj.scale = (bunny_scale,) * 3
     # Materials from OBJ mtl are usually auto-assigned; add fallbacks if needed
     if not bunny_obj.data.materials:
-        bunny_obj.data.materials.append(gray_mat)
+        bunny_obj.data.materials.append(base_mat)
         bunny_obj.data.materials.append(red_mat)
 
-    # Create sphere object
+    # Create sphere object (Gauss map surface) - same 90° x rotation as bunny
     sphere_obj = bpy.data.objects.new("GaussSphere", mesh_cache_sphere[0])
     bpy.context.collection.objects.link(sphere_obj)
     sphere_obj.location = SPHERE_OFFSET
+    sphere_obj.rotation_euler = (math.pi / 2, 0, 0)
     sphere_obj.scale = (SPHERE_SCALE,) * 3
-    if not sphere_obj.data.materials:
-        sphere_obj.data.materials.append(red_mat)
+    sphere_obj.data.materials.clear()
+    sphere_obj.data.materials.append(sphere_mat)
 
-    # Wireframe sphere backdrop for Gauss map
+    # Wireframe sphere backdrop for Gauss map (same rotation as bunny/sphere surface)
     bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=1.0)
     wire_sphere = bpy.context.active_object
     wire_sphere.name = "SphereBackdrop"
     wire_sphere.location = SPHERE_OFFSET
+    wire_sphere.rotation_euler = (math.pi / 2, 0, 0)
     wire_sphere.scale = (SPHERE_SCALE,) * 3
     wire_mat = bpy.data.materials.new(name="wire")
     wire_mat.use_nodes = True
@@ -178,10 +207,24 @@ def main():
     wire_sphere.data.materials.append(wire_mat)
     wire_sphere.display_type = "WIRE"
 
-    # Camera
-    bpy.ops.object.camera_add(location=(0, -6, 2.5))
+    # Camera - frame bunny (left) and sphere (right) nicely
+    bpy.ops.object.camera_add(location=(0, -4.5, 2.8))
     cam = bpy.context.active_object
-    cam.rotation_euler = (1.1, 0, 0)
+    cam.rotation_euler = (1.15, 0, 0)
+
+    # Environment light
+    if bpy.context.scene.world is None:
+        bpy.context.scene.world = bpy.data.worlds.new("World")
+    world = bpy.context.scene.world
+    world.use_nodes = True
+    nt = world.node_tree
+    bg = next((n for n in nt.nodes if n.type == "BACKGROUND"), None)
+    if bg is None:
+        bg = nt.nodes.new("ShaderNodeBackground")
+        out = next(n for n in nt.nodes if n.type == "OUTPUT_WORLD")
+        nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    bg.inputs["Color"].default_value = (0.7, 0.75, 0.8, 1.0)
+    bg.inputs["Strength"].default_value = 0.4
 
     # Lights
     bpy.ops.object.light_add(type="AREA", location=(5, -5, 8))
@@ -206,6 +249,13 @@ def main():
     # Frame handler
     if frame_change_handler not in bpy.app.handlers.frame_change_pre:
         bpy.app.handlers.frame_change_pre.append(frame_change_handler)
+
+    # Smooth shading for all mesh objects
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in bpy.data.objects:
+        if obj.type == "MESH":
+            obj.select_set(True)
+    bpy.ops.object.shade_smooth()
 
     # Select camera for convenience
     bpy.ops.object.select_all(action="DESELECT")
